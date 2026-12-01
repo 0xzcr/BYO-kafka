@@ -1,10 +1,18 @@
 package com.simplekafka.broker;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 //defines the wire protocol for the Kafka broker.
 public class Protocol {
@@ -26,16 +34,184 @@ public class Protocol {
     public static final byte REPLICATE_ACK = 0x22; //follower says 'replication succeed'
     public static final byte TOPIC_NOTIFICATION = 0x23; // tell other brokers 'a new topic has been created'
 
+    // ------------------------------------------------------------------
+    // Framing: every message on the wire is [length: 4 bytes][payload].
+    // The payloads below have no end marker of their own, so the length
+    // prefix is what tells a reader where one message stops (as in Kafka).
+    // ------------------------------------------------------------------
+
+    /**
+     * Open a connection, resolving the host name now (a container can change address on restart).
+     * A name that doesn't resolve (a stopped container) is an IOException like any unreachable broker.
+     */
+    public static SocketChannel connect(String host, int port) throws IOException {
+        InetSocketAddress address = new InetSocketAddress(host, port);
+        if (address.isUnresolved()) {
+            throw new UnknownHostException(host);
+        }
+        return SocketChannel.open(address);
+    }
+
+    /**
+     * Write one length-prefixed message
+     */
+    public static void writeFrame(SocketChannel channel, ByteBuffer payload) throws IOException {
+        ByteBuffer frame = ByteBuffer.allocate(4 + payload.remaining());
+        frame.putInt(payload.remaining());
+        frame.put(payload);
+        frame.flip();
+        while (frame.hasRemaining()) {
+            channel.write(frame);
+        }
+    }
+
+    /**
+     * Read one length-prefixed message; EOFException when the other side has closed
+     */
+    public static ByteBuffer readFrame(SocketChannel channel) throws IOException {
+        ByteBuffer header = ByteBuffer.allocate(4);
+        readFully(channel, header);
+        int length = header.flip().getInt();
+        ByteBuffer payload = ByteBuffer.allocate(length);
+        readFully(channel, payload);
+        return payload.flip();
+    }
+
+    private static void readFully(SocketChannel channel, ByteBuffer buffer) throws IOException {
+        while (buffer.hasRemaining()) {
+            if (channel.read(buffer) < 0) {
+                throw new EOFException("connection closed");
+            }
+        }
+    }
+
+    /**
+     * Read a [length: 2 bytes][UTF-8 bytes] string, the layout every encoder here uses
+     */
+    public static String readString(ByteBuffer buffer) {
+        byte[] bytes = new byte[buffer.getShort()];
+        buffer.get(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private static void writeString(DataOutputStream out, String value) throws IOException {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        out.writeShort(bytes.length);
+        out.write(bytes);
+    }
+
     /**
      * Send an error response to the client
      */
     public static void sendErrorResponse(SocketChannel channel, String errorMessage) throws IOException {
-        ByteBuffer buffer = ByteBuffer.allocate(3 + errorMessage.length()); // a java byte is 1 byte and a short is 2 bytes; 1+2=3
+        writeFrame(channel, encodeError(errorMessage));
+    }
+
+    /**
+     * Encode an error response: [ERROR_RESPONSE][length: 2 bytes][message]
+     */
+    public static ByteBuffer encodeError(String errorMessage) {
+        byte[] message = errorMessage.getBytes(StandardCharsets.UTF_8); // byte length, not character count
+        ByteBuffer buffer = ByteBuffer.allocate(3 + message.length); // a java byte is 1 byte and a short is 2 bytes; 1+2=3
         buffer.put(ERROR_RESPONSE);
-        buffer.putShort((short) errorMessage.length());
-        buffer.put(errorMessage.getBytes());
-        buffer.flip();
-        channel.write(buffer);
+        buffer.putShort((short) message.length);
+        buffer.put(message);
+        return buffer.flip();
+    }
+
+    // ------------------------------------------------------------------
+    // Broker-side encoders: the mirror images of the decoders further down
+    // ------------------------------------------------------------------
+
+    /**
+     * Encode a produce response: [PRODUCE_RESPONSE][offset: 8 bytes][status: 0 = ok]
+     */
+    public static ByteBuffer encodeProduceResponse(long offset) {
+        ByteBuffer buffer = ByteBuffer.allocate(10);
+        buffer.put(PRODUCE_RESPONSE);
+        buffer.putLong(offset);
+        buffer.put((byte) 0);
+        return buffer.flip();
+    }
+
+    /**
+     * Encode a fetch response: [FETCH_RESPONSE][count] then [offset][size][bytes] per message
+     */
+    public static ByteBuffer encodeFetchResponse(List<Message> messages) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes); // big-endian, the same layout ByteBuffer reads
+        out.writeByte(FETCH_RESPONSE);
+        out.writeInt(messages.size());
+        for (Message message : messages) {
+            out.writeLong(message.offset());
+            out.writeInt(message.value().length);
+            out.write(message.value());
+        }
+        return ByteBuffer.wrap(bytes.toByteArray());
+    }
+
+    /**
+     * Encode a metadata response: the live brokers, then every topic with its partitions
+     */
+    public static ByteBuffer encodeMetadataResponse(Collection<BrokerInfo> brokers,
+                                                    Map<String, List<PartitionMetadata>> topics) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeByte(METADATA_RESPONSE);
+
+        out.writeInt(brokers.size());
+        for (BrokerInfo broker : brokers) {
+            out.writeInt(broker.getId());
+            writeString(out, broker.getHost());
+            out.writeInt(broker.getPort());
+        }
+
+        out.writeInt(topics.size());
+        for (Map.Entry<String, List<PartitionMetadata>> topic : topics.entrySet()) {
+            writeString(out, topic.getKey());
+            writePartitions(out, topic.getValue());
+        }
+        return ByteBuffer.wrap(bytes.toByteArray());
+    }
+
+    private static void writePartitions(DataOutputStream out, List<PartitionMetadata> partitions) throws IOException {
+        out.writeInt(partitions.size());
+        for (PartitionMetadata partition : partitions) {
+            out.writeInt(partition.getId());
+            out.writeInt(partition.getLeader());
+            writeInts(out, partition.getReplicas());
+        }
+    }
+
+    private static void writeInts(DataOutputStream out, List<Integer> values) throws IOException {
+        out.writeInt(values.size());
+        for (int value : values) {
+            out.writeInt(value);
+        }
+    }
+
+    /**
+     * Encode a bare success response such as CREATE_TOPIC_RESPONSE or REPLICATE_ACK: [type][status: 0 = ok]
+     */
+    public static ByteBuffer encodeStatusResponse(byte responseType) {
+        ByteBuffer buffer = ByteBuffer.allocate(2);
+        buffer.put(responseType);
+        buffer.put((byte) 0);
+        return buffer.flip();
+    }
+
+    /**
+     * Decode a status response; returns null on success, otherwise the error text
+     */
+    public static String decodeStatusResponse(ByteBuffer buffer, byte expectedType) {
+        byte responseType = buffer.get();
+        if (responseType == ERROR_RESPONSE) {
+            return readString(buffer);
+        }
+        if (responseType != expectedType) {
+            return "Invalid response type";
+        }
+        return buffer.get() == 0 ? null : "Request failed";
     }
 
     /**
@@ -96,7 +272,7 @@ public class Protocol {
      * Encode a replication request
      */
     public static ByteBuffer encodeReplicateRequest(String topic, int partition, long offset, byte[] message) {
-        ByteBuffer buffer = ByteBuffer.allocate(17 + topic.length() + message.length);
+        ByteBuffer buffer = ByteBuffer.allocate(19 + topic.length() + message.length); // 1 type + 2 topic length + 4 partition + 8 offset + 4 size
         buffer.put(REPLICATE);
         buffer.putShort((short) topic.length());
         buffer.put(topic.getBytes());

@@ -22,7 +22,7 @@ public class ZookeeperClient implements Watcher { //implement Watcher interface 
 
     // logger for logging messages related to the ZookeeperClient class.
     private static final Logger LOGGER = Logger.getLogger(ZookeeperClient.class.getName());
-    private static final int SESSION_TIMEOUT = 30000;
+    private static final int SESSION_TIMEOUT = 6000; // short, so a crashed broker is noticed (and its partitions re-led) within seconds
 
     private final String host;
     private final int port;
