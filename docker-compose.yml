@@ -1,0 +1,29 @@
+# A three-broker cluster plus ZooKeeper.
+#   docker compose up -d --build
+#   ./failover-demo.sh            (writes, stops a broker, writes again, reads everything back)
+x-broker: &broker
+  build: .
+  depends_on: [zookeeper]
+  environment: &broker-env
+    ZK_CONNECT: zookeeper:2181
+    DATA_DIR: /data
+
+services:
+  zookeeper:
+    image: zookeeper:3.8
+
+  broker1:
+    <<: *broker
+    environment: { <<: *broker-env, BROKER_ID: "1", BROKER_HOST: broker1, BROKER_PORT: "9091" }
+  broker2:
+    <<: *broker
+    environment: { <<: *broker-env, BROKER_ID: "2", BROKER_HOST: broker2, BROKER_PORT: "9092" }
+  broker3:
+    <<: *broker
+    environment: { <<: *broker-env, BROKER_ID: "3", BROKER_HOST: broker3, BROKER_PORT: "9093" }
+
+  # runs the client demo inside the cluster's network: docker compose run --rm demo <round>
+  demo:
+    build: .
+    profiles: [tools]
+    entrypoint: ["java", "-cp", "app.jar", "com.simplekafka.client.Demo", "broker1:9091,broker2:9092,broker3:9093"]
